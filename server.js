@@ -18,12 +18,20 @@ const CONFIG = {
   RATE_LIMIT_MAX_REQUESTS: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100,
   PERSISTENCE_FILE: process.env.PERSISTENCE_FILE || path.join(__dirname, 'node-status-data.json'),
   PERSISTENCE_INTERVAL: parseInt(process.env.PERSISTENCE_INTERVAL) || 30 * 1000,
+  PERSISTENCE_MIN_INTERVAL: parseInt(process.env.PERSISTENCE_MIN_INTERVAL) || 5 * 1000,
   ENABLE_AUTH: process.env.ENABLE_AUTH !== 'false',
 };
 
 // 数据存储结构
 const nodes = new Map();
 const rateLimitStore = new Map();
+
+// 持久化节流状态
+let persistenceState = {
+  lastSaveTime: 0,
+  pendingSave: false,
+  saveTimeout: null
+};
 
 // 中间件配置
 app.use(bodyParser.json());
@@ -156,6 +164,39 @@ function cleanupRateLimitStore() {
   }
 }
 
+// 辅助函数：严格解析数值字符串
+// 只接受纯数字格式，不接受混有字母的字符串
+function strictParseNumber(value) {
+  if (typeof value === 'number') {
+    return isFinite(value) ? value : null;
+  }
+  
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    
+    if (trimmed === '') {
+      return null;
+    }
+    
+    // 严格的数字正则表达式：
+    // - 可选的正负号
+    // - 整数部分（至少一位数字）
+    // - 可选的小数部分（小数点后至少一位数字）
+    // - 可选的科学计数法部分
+    const strictNumberRegex = /^[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/;
+    
+    if (!strictNumberRegex.test(trimmed)) {
+      return null;
+    }
+    
+    const parsed = parseFloat(trimmed);
+    
+    return isFinite(parsed) ? parsed : null;
+  }
+  
+  return null;
+}
+
 // 辅助函数：更新时序数据
 function updateTimeseries(nodeInfo, metricName, value, timestamp) {
   if (!nodeInfo.metrics[metricName]) {
@@ -181,8 +222,8 @@ function updateTimeseries(nodeInfo, metricName, value, timestamp) {
   return true;
 }
 
-// 辅助函数：持久化数据到文件
-function saveDataToFile() {
+// 辅助函数：实际执行文件写入
+function doSaveDataToFile() {
   try {
     const dataToSave = {};
     for (const [nodeId, nodeInfo] of nodes.entries()) {
@@ -195,9 +236,43 @@ function saveDataToFile() {
     
     const jsonContent = JSON.stringify(dataToSave, null, 2);
     fs.writeFileSync(CONFIG.PERSISTENCE_FILE, jsonContent, 'utf8');
+    
+    persistenceState.lastSaveTime = Date.now();
+    persistenceState.pendingSave = false;
+    
     console.log(`[持久化] 数据已保存到: ${CONFIG.PERSISTENCE_FILE}`);
   } catch (error) {
     console.error(`[持久化] 保存数据失败: ${error.message}`);
+  }
+}
+
+// 辅助函数：带节流的持久化数据到文件
+// 使用节流+防抖策略：
+// 1. 如果距离上次保存超过最小间隔，立即保存
+// 2. 如果在最小间隔内，设置延迟保存，等待更稳定的状态
+function saveDataToFile(force = false) {
+  const now = Date.now();
+  const timeSinceLastSave = now - persistenceState.lastSaveTime;
+  
+  // 强制保存或距离上次保存超过最小间隔
+  if (force || timeSinceLastSave >= CONFIG.PERSISTENCE_MIN_INTERVAL) {
+    // 清除之前的延迟保存
+    if (persistenceState.saveTimeout) {
+      clearTimeout(persistenceState.saveTimeout);
+      persistenceState.saveTimeout = null;
+    }
+    
+    doSaveDataToFile();
+  } else if (!persistenceState.pendingSave) {
+    // 设置延迟保存
+    const delay = CONFIG.PERSISTENCE_MIN_INTERVAL - timeSinceLastSave;
+    persistenceState.pendingSave = true;
+    
+    persistenceState.saveTimeout = setTimeout(() => {
+      doSaveDataToFile();
+    }, delay);
+    
+    console.log(`[持久化] 数据变更已记录，将在 ${delay}ms 后保存（节流保护）`);
   }
 }
 
@@ -294,35 +369,27 @@ app.post('/api/report', (req, res) => {
     
     if (metrics && typeof metrics === 'object') {
       for (const [metricName, value] of Object.entries(metrics)) {
-        let numValue;
+        // 使用严格解析函数
+        const numValue = strictParseNumber(value);
         
-        // 验证指标值是否为有效数值
-        if (typeof value === 'number') {
-          if (!isFinite(value)) {
-            invalidMetrics.push({
-              name: metricName,
-              value: value,
-              reason: '不是有限数值'
-            });
-            continue;
+        if (numValue === null) {
+          let reason;
+          if (typeof value === 'string') {
+            if (value.trim() === '') {
+              reason = '空字符串';
+            } else {
+              reason = '字符串包含非数字字符，无法严格解析为数值';
+            }
+          } else if (typeof value === 'number') {
+            reason = '不是有限数值（Infinity或NaN）';
+          } else {
+            reason = `不支持的类型: ${typeof value}`;
           }
-          numValue = value;
-        } else if (typeof value === 'string') {
-          const parsed = parseFloat(value);
-          if (isNaN(parsed) || !isFinite(parsed)) {
-            invalidMetrics.push({
-              name: metricName,
-              value: value,
-              reason: '无法解析为有效数值'
-            });
-            continue;
-          }
-          numValue = parsed;
-        } else {
+          
           invalidMetrics.push({
             name: metricName,
             value: value,
-            reason: `不支持的类型: ${typeof value}`
+            reason: reason
           });
           continue;
         }
@@ -390,7 +457,7 @@ app.post('/api/report', (req, res) => {
 // API 端点：获取所有节点状态
 app.get('/api/status', (req, res) => {
   try {
-    const { includeMetrics, metricsCount, ifModifiedSince } = req.query;
+    const { includeMetrics, metricsCount } = req.query;
     const shouldIncludeMetrics = includeMetrics === 'true' || includeMetrics === '1';
     const maxMetricsCount = metricsCount ? parseInt(metricsCount) : 10;
     
@@ -553,16 +620,18 @@ app.get('/health', (req, res) => {
       Date.now() - n.lastReportTime.getTime() <= CONFIG.NODE_EXPIRE_TIME
     ).length,
     config: {
-      nodeExpireTimeMinutes: CONFIG.NODE_EXPIRE_TIME / 1000 / 60,
-      cleanupIntervalSeconds: CONFIG.CLEANUP_INTERVAL / 1000,
+      nodeExpireTimeSeconds: Math.floor(CONFIG.NODE_EXPIRE_TIME / 1000),
+      nodeExpireTimeMinutes: Math.round(CONFIG.NODE_EXPIRE_TIME / 1000 / 60 * 10) / 10,
+      cleanupIntervalSeconds: Math.floor(CONFIG.CLEANUP_INTERVAL / 1000),
       maxTimeseriesEntries: CONFIG.MAX_TIMESERIES_ENTRIES,
       maxMetricsPerNode: CONFIG.MAX_METRICS_PER_NODE,
       trustProxy: CONFIG.TRUST_PROXY,
       enableAuth: CONFIG.ENABLE_AUTH,
-      rateLimitWindowSeconds: CONFIG.RATE_LIMIT_WINDOW / 1000,
+      rateLimitWindowSeconds: Math.floor(CONFIG.RATE_LIMIT_WINDOW / 1000),
       rateLimitMaxRequests: CONFIG.RATE_LIMIT_MAX_REQUESTS,
       persistenceEnabled: true,
-      persistenceFile: CONFIG.PERSISTENCE_FILE
+      persistenceFile: CONFIG.PERSISTENCE_FILE,
+      persistenceMinIntervalSeconds: Math.floor(CONFIG.PERSISTENCE_MIN_INTERVAL / 1000)
     }
   });
 });
@@ -583,15 +652,18 @@ const server = app.listen(PORT, () => {
   console.log('  - DELETE /api/status/:nodeId  手动删除节点');
   console.log('  - GET  /health        健康检查');
   console.log('\n配置参数:');
-  console.log(`  - 节点过期时间: ${CONFIG.NODE_EXPIRE_TIME / 1000 / 60} 分钟`);
-  console.log(`  - 清理检查间隔: ${CONFIG.CLEANUP_INTERVAL / 1000} 秒`);
+  const nodeExpireSeconds = Math.floor(CONFIG.NODE_EXPIRE_TIME / 1000);
+  const nodeExpireMinutes = Math.round(CONFIG.NODE_EXPIRE_TIME / 1000 / 60 * 10) / 10;
+  console.log(`  - 节点过期时间: ${nodeExpireSeconds} 秒 (${nodeExpireMinutes} 分钟)`);
+  console.log(`  - 清理检查间隔: ${Math.floor(CONFIG.CLEANUP_INTERVAL / 1000)} 秒`);
   console.log(`  - 时序数据保留: ${CONFIG.MAX_TIMESERIES_ENTRIES} 条/指标`);
   console.log(`  - 单节点指标上限: ${CONFIG.MAX_METRICS_PER_NODE} 个`);
   console.log(`  - 代理信任模式: ${CONFIG.TRUST_PROXY ? '开启' : '关闭'}`);
   console.log(`  - API认证: ${CONFIG.ENABLE_AUTH ? '开启' : '关闭'}`);
-  console.log(`  - 频率限制: ${CONFIG.RATE_LIMIT_MAX_REQUESTS} 次/${CONFIG.RATE_LIMIT_WINDOW / 1000} 秒`);
+  console.log(`  - 频率限制: ${CONFIG.RATE_LIMIT_MAX_REQUESTS} 次/${Math.floor(CONFIG.RATE_LIMIT_WINDOW / 1000)} 秒`);
   console.log(`  - 数据持久化文件: ${CONFIG.PERSISTENCE_FILE}`);
-  console.log(`  - 持久化间隔: ${CONFIG.PERSISTENCE_INTERVAL / 1000} 秒`);
+  console.log(`  - 持久化最小间隔: ${Math.floor(CONFIG.PERSISTENCE_MIN_INTERVAL / 1000)} 秒`);
+  console.log(`  - 定时持久化间隔: ${Math.floor(CONFIG.PERSISTENCE_INTERVAL / 1000)} 秒`);
   
   if (CONFIG.ENABLE_AUTH) {
     console.log('\n⚠️  API认证已开启，请使用以下方式认证:');
@@ -609,15 +681,15 @@ const server = app.listen(PORT, () => {
 
 // 启动定时清理任务
 setInterval(cleanupExpiredNodes, CONFIG.CLEANUP_INTERVAL);
-console.log(`\n[定时任务] 过期节点清理任务已启动，间隔 ${CONFIG.CLEANUP_INTERVAL / 1000} 秒`);
+console.log(`\n[定时任务] 过期节点清理任务已启动，间隔 ${Math.floor(CONFIG.CLEANUP_INTERVAL / 1000)} 秒`);
 
 // 启动频率限制存储清理任务
 setInterval(cleanupRateLimitStore, CONFIG.CLEANUP_INTERVAL * 2);
-console.log(`[定时任务] 频率限制存储清理任务已启动，间隔 ${CONFIG.CLEANUP_INTERVAL * 2 / 1000} 秒`);
+console.log(`[定时任务] 频率限制存储清理任务已启动，间隔 ${Math.floor(CONFIG.CLEANUP_INTERVAL * 2 / 1000)} 秒`);
 
 // 启动定时持久化任务
 setInterval(saveDataToFile, CONFIG.PERSISTENCE_INTERVAL);
-console.log(`[定时任务] 数据持久化任务已启动，间隔 ${CONFIG.PERSISTENCE_INTERVAL / 1000} 秒`);
+console.log(`[定时任务] 数据持久化任务已启动，间隔 ${Math.floor(CONFIG.PERSISTENCE_INTERVAL / 1000)} 秒`);
 
 // 优雅关闭
 async function gracefulShutdown(signal) {
