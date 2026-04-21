@@ -1,31 +1,117 @@
 const express = require('express');
 const bodyParser = require('body-parser');
+const fs = require('fs');
+const path = require('path');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 // 配置参数
 const CONFIG = {
-  NODE_EXPIRE_TIME: 5 * 60 * 1000, // 节点过期时间：5分钟（毫秒）
-  CLEANUP_INTERVAL: 60 * 1000, // 清理间隔：1分钟（毫秒）
-  MAX_TIMESERIES_ENTRIES: 100, // 每个指标保留的最大时序数据条数
+  NODE_EXPIRE_TIME: parseInt(process.env.NODE_EXPIRE_TIME) || 5 * 60 * 1000,
+  CLEANUP_INTERVAL: parseInt(process.env.CLEANUP_INTERVAL) || 60 * 1000,
+  MAX_TIMESERIES_ENTRIES: parseInt(process.env.MAX_TIMESERIES_ENTRIES) || 100,
+  MAX_METRICS_PER_NODE: parseInt(process.env.MAX_METRICS_PER_NODE) || 50,
+  API_TOKEN: process.env.API_TOKEN || 'my-secret-token-2024',
+  TRUST_PROXY: process.env.TRUST_PROXY === 'true',
+  RATE_LIMIT_WINDOW: parseInt(process.env.RATE_LIMIT_WINDOW) || 60 * 1000,
+  RATE_LIMIT_MAX_REQUESTS: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100,
+  PERSISTENCE_FILE: process.env.PERSISTENCE_FILE || path.join(__dirname, 'node-status-data.json'),
+  PERSISTENCE_INTERVAL: parseInt(process.env.PERSISTENCE_INTERVAL) || 30 * 1000,
+  ENABLE_AUTH: process.env.ENABLE_AUTH !== 'false',
 };
 
 // 数据存储结构
-// nodes: Map<nodeId, nodeInfo>
-// nodeInfo 结构:
-// {
-//   id: string,           // 节点ID
-//   name: string,         // 节点名称
-//   ip: string,           // 节点IP
-//   lastReportTime: Date, // 最后上报时间
-//   status: object,       // 当前状态
-//   metrics: object,      // 时序指标数据 { metricName: [{value, timestamp}] }
-// }
 const nodes = new Map();
+const rateLimitStore = new Map();
 
 // 中间件配置
 app.use(bodyParser.json());
+
+if (CONFIG.TRUST_PROXY) {
+  app.set('trust proxy', true);
+  console.log('[配置] 已启用代理信任模式，将使用 X-Forwarded-For 获取真实IP');
+}
+
+// 辅助函数：获取真实客户端IP
+function getRealIp(req) {
+  if (CONFIG.TRUST_PROXY) {
+    const xForwardedFor = req.headers['x-forwarded-for'];
+    if (xForwardedFor) {
+      const ips = xForwardedFor.split(',').map(ip => ip.trim());
+      if (ips.length > 0) {
+        return ips[0];
+      }
+    }
+    const xRealIp = req.headers['x-real-ip'];
+    if (xRealIp) {
+      return xRealIp;
+    }
+  }
+  return req.ip || req.connection.remoteAddress || 'unknown';
+}
+
+// 中间件：API Token认证
+function authenticateToken(req, res, next) {
+  if (!CONFIG.ENABLE_AUTH) {
+    return next();
+  }
+  
+  const token = req.headers['authorization']?.replace('Bearer ', '') || req.query.token;
+  
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      error: '未提供认证Token',
+      detail: '请在 Authorization 头中提供 Bearer Token 或在 query 参数中提供 token'
+    });
+  }
+  
+  if (token !== CONFIG.API_TOKEN) {
+    return res.status(403).json({
+      success: false,
+      error: 'Token无效'
+    });
+  }
+  
+  next();
+}
+
+// 中间件：请求频率限制
+function rateLimit(req, res, next) {
+  const clientIp = getRealIp(req);
+  const now = Date.now();
+  const windowStart = now - CONFIG.RATE_LIMIT_WINDOW;
+  
+  if (!rateLimitStore.has(clientIp)) {
+    rateLimitStore.set(clientIp, []);
+  }
+  
+  const requestHistory = rateLimitStore.get(clientIp);
+  
+  // 清理过期的请求记录
+  const validRequests = requestHistory.filter(time => time > windowStart);
+  rateLimitStore.set(clientIp, validRequests);
+  
+  if (validRequests.length >= CONFIG.RATE_LIMIT_MAX_REQUESTS) {
+    const oldestRequest = Math.min(...validRequests);
+    const retryAfter = Math.ceil((oldestRequest + CONFIG.RATE_LIMIT_WINDOW - now) / 1000);
+    
+    return res.status(429).json({
+      success: false,
+      error: '请求过于频繁',
+      detail: `请稍后重试，${retryAfter}秒后可恢复`,
+      retryAfter
+    });
+  }
+  
+  validRequests.push(now);
+  next();
+}
+
+// 应用中间件到所有API端点
+app.use('/api/', authenticateToken);
+app.use('/api/', rateLimit);
 
 // 辅助函数：清理过期节点
 function cleanupExpiredNodes() {
@@ -48,30 +134,87 @@ function cleanupExpiredNodes() {
 // 辅助函数：更新时序数据
 function updateTimeseries(nodeInfo, metricName, value, timestamp) {
   if (!nodeInfo.metrics[metricName]) {
+    // 检查是否超过指标名数量限制
+    const currentMetricsCount = Object.keys(nodeInfo.metrics).length;
+    if (currentMetricsCount >= CONFIG.MAX_METRICS_PER_NODE) {
+      return false;
+    }
     nodeInfo.metrics[metricName] = [];
   }
   
   const timeseries = nodeInfo.metrics[metricName];
   
-  // 添加新数据点
   timeseries.push({
     value,
     timestamp: timestamp.toISOString()
   });
   
-  // 限制数据点数量
   if (timeseries.length > CONFIG.MAX_TIMESERIES_ENTRIES) {
     timeseries.shift();
+  }
+  
+  return true;
+}
+
+// 辅助函数：持久化数据到文件
+function saveDataToFile() {
+  try {
+    const dataToSave = {};
+    for (const [nodeId, nodeInfo] of nodes.entries()) {
+      dataToSave[nodeId] = {
+        ...nodeInfo,
+        lastReportTime: nodeInfo.lastReportTime.toISOString(),
+        registeredAt: nodeInfo.registeredAt.toISOString()
+      };
+    }
+    
+    const jsonContent = JSON.stringify(dataToSave, null, 2);
+    fs.writeFileSync(CONFIG.PERSISTENCE_FILE, jsonContent, 'utf8');
+    console.log(`[持久化] 数据已保存到: ${CONFIG.PERSISTENCE_FILE}`);
+  } catch (error) {
+    console.error(`[持久化] 保存数据失败: ${error.message}`);
+  }
+}
+
+// 辅助函数：从文件加载数据
+function loadDataFromFile() {
+  try {
+    if (fs.existsSync(CONFIG.PERSISTENCE_FILE)) {
+      const fileContent = fs.readFileSync(CONFIG.PERSISTENCE_FILE, 'utf8');
+      const loadedData = JSON.parse(fileContent);
+      
+      let loadedCount = 0;
+      const now = Date.now();
+      
+      for (const [nodeId, nodeInfo] of Object.entries(loadedData)) {
+        const lastReportTime = new Date(nodeInfo.lastReportTime);
+        
+        // 只加载未过期的节点
+        if (now - lastReportTime.getTime() <= CONFIG.NODE_EXPIRE_TIME) {
+          nodes.set(nodeId, {
+            ...nodeInfo,
+            lastReportTime: lastReportTime,
+            registeredAt: new Date(nodeInfo.registeredAt)
+          });
+          loadedCount++;
+        }
+      }
+      
+      if (loadedCount > 0) {
+        console.log(`[持久化] 已从文件加载 ${loadedCount} 个节点数据`);
+      }
+    }
+  } catch (error) {
+    console.error(`[持久化] 加载数据失败: ${error.message}`);
   }
 }
 
 // API 端点：节点注册和状态上报
-// 设计为单端点，简化客户端实现：注册即上报，上报即更新
 app.post('/api/report', (req, res) => {
   try {
     const { nodeId, nodeName, nodeIp, status, metrics } = req.body;
+    const clientIp = getRealIp(req);
     
-    // 验证必需参数
     if (!nodeId) {
       return res.status(400).json({
         success: false,
@@ -80,8 +223,9 @@ app.post('/api/report', (req, res) => {
     }
     
     const now = new Date();
+    const warnings = [];
+    const errors = [];
     
-    // 查找或创建节点信息
     let nodeInfo;
     const isNewNode = !nodes.has(nodeId);
     
@@ -89,20 +233,29 @@ app.post('/api/report', (req, res) => {
       nodeInfo = {
         id: nodeId,
         name: nodeName || nodeId,
-        ip: nodeIp || req.ip,
+        ip: nodeIp || clientIp,
         lastReportTime: now,
         status: {},
         metrics: {},
         registeredAt: now
       };
       nodes.set(nodeId, nodeInfo);
-      console.log(`[注册] 新节点注册: ${nodeId} (${nodeInfo.name})`);
+      console.log(`[注册] 新节点注册: ${nodeId} (${nodeInfo.name}) IP: ${nodeInfo.ip}`);
     } else {
       nodeInfo = nodes.get(nodeId);
+      
+      // 节点信息保护：检查IP是否匹配
+      const requestIp = nodeIp || clientIp;
+      if (nodeInfo.ip !== requestIp) {
+        // 允许IP变化，但记录警告
+        const oldIp = nodeInfo.ip;
+        nodeInfo.ip = requestIp;
+        warnings.push(`节点IP已更新: ${oldIp} -> ${requestIp}`);
+        console.log(`[警告] 节点IP变化: ${nodeId} ${oldIp} -> ${requestIp}`);
+      }
+      
       nodeInfo.lastReportTime = now;
-      // 更新节点信息（如果提供了）
       if (nodeName) nodeInfo.name = nodeName;
-      if (nodeIp) nodeInfo.ip = nodeIp;
     }
     
     // 更新状态
@@ -110,25 +263,98 @@ app.post('/api/report', (req, res) => {
       nodeInfo.status = { ...nodeInfo.status, ...status };
     }
     
-    // 更新指标时序数据
+    // 处理指标数据
+    const invalidMetrics = [];
+    const skippedMetrics = [];
+    
     if (metrics && typeof metrics === 'object') {
       for (const [metricName, value] of Object.entries(metrics)) {
-        // 只处理数值类型的指标
-        if (typeof value === 'number' || (typeof value === 'string' && !isNaN(parseFloat(value)))) {
-          const numValue = typeof value === 'number' ? value : parseFloat(value);
-          updateTimeseries(nodeInfo, metricName, numValue, now);
+        let numValue;
+        
+        // 验证指标值是否为有效数值
+        if (typeof value === 'number') {
+          if (!isFinite(value)) {
+            invalidMetrics.push({
+              name: metricName,
+              value: value,
+              reason: '不是有限数值'
+            });
+            continue;
+          }
+          numValue = value;
+        } else if (typeof value === 'string') {
+          const parsed = parseFloat(value);
+          if (isNaN(parsed) || !isFinite(parsed)) {
+            invalidMetrics.push({
+              name: metricName,
+              value: value,
+              reason: '无法解析为有效数值'
+            });
+            continue;
+          }
+          numValue = parsed;
+        } else {
+          invalidMetrics.push({
+            name: metricName,
+            value: value,
+            reason: `不支持的类型: ${typeof value}`
+          });
+          continue;
+        }
+        
+        // 更新时序数据
+        const updated = updateTimeseries(nodeInfo, metricName, numValue, now);
+        if (!updated) {
+          skippedMetrics.push({
+            name: metricName,
+            reason: `已达到每个节点最大指标数量限制 (${CONFIG.MAX_METRICS_PER_NODE})`
+          });
         }
       }
     }
     
+    // 收集警告和错误信息
+    if (invalidMetrics.length > 0) {
+      warnings.push(`发现 ${invalidMetrics.length} 个无效指标已被忽略`);
+      console.log(`[警告] 节点 ${nodeId} 存在无效指标:`, invalidMetrics);
+    }
+    
+    if (skippedMetrics.length > 0) {
+      errors.push(`有 ${skippedMetrics.length} 个指标因超出限制未被处理`);
+      console.log(`[错误] 节点 ${nodeId} 指标超出限制:`, skippedMetrics);
+    }
+    
     console.log(`[上报] 节点状态更新: ${nodeId}`);
     
-    res.json({
+    const response = {
       success: true,
       message: isNewNode ? '节点注册成功' : '状态上报成功',
       nodeId,
       timestamp: now.toISOString()
-    });
+    };
+    
+    if (warnings.length > 0) {
+      response.warnings = warnings;
+    }
+    
+    if (errors.length > 0) {
+      response.errors = errors;
+      response.success = false;
+      return res.status(400).json(response);
+    }
+    
+    // 返回无效和跳过的指标详情（如果有）
+    if (invalidMetrics.length > 0 || skippedMetrics.length > 0) {
+      response.details = {};
+      if (invalidMetrics.length > 0) {
+        response.details.invalidMetrics = invalidMetrics;
+      }
+      if (skippedMetrics.length > 0) {
+        response.details.skippedMetrics = skippedMetrics;
+      }
+    }
+    
+    res.json(response);
     
   } catch (error) {
     console.error(`[错误] 处理上报请求失败: ${error.message}`);
@@ -142,9 +368,9 @@ app.post('/api/report', (req, res) => {
 // API 端点：获取所有节点状态
 app.get('/api/status', (req, res) => {
   try {
-    const { includeMetrics, metricsCount } = req.query;
+    const { includeMetrics, metricsCount, ifModifiedSince } = req.query;
     const shouldIncludeMetrics = includeMetrics === 'true' || includeMetrics === '1';
-    const maxMetricsCount = metricsCount ? parseInt(metricsCount) : 10; // 默认返回最近10条
+    const maxMetricsCount = metricsCount ? parseInt(metricsCount) : 10;
     
     const statusList = [];
     const now = Date.now();
@@ -158,17 +384,16 @@ app.get('/api/status', (req, res) => {
         nodeName: nodeInfo.name,
         nodeIp: nodeInfo.ip,
         lastReportTime: nodeInfo.lastReportTime.toISOString(),
-        timeSinceLastReport: Math.floor(timeSinceLastReport / 1000), // 秒
+        timeSinceLastReport: Math.floor(timeSinceLastReport / 1000),
         isExpired,
         status: nodeInfo.status,
-        registeredAt: nodeInfo.registeredAt.toISOString()
+        registeredAt: nodeInfo.registeredAt.toISOString(),
+        metricsCount: Object.keys(nodeInfo.metrics).length
       };
       
-      // 如果需要包含指标数据
       if (shouldIncludeMetrics) {
         nodeStatus.metrics = {};
         for (const [metricName, timeseries] of Object.entries(nodeInfo.metrics)) {
-          // 只返回最近的 N 条数据
           const recentData = timeseries.slice(-maxMetricsCount);
           if (recentData.length > 0) {
             nodeStatus.metrics[metricName] = {
@@ -182,7 +407,6 @@ app.get('/api/status', (req, res) => {
       statusList.push(nodeStatus);
     }
     
-    // 按最后上报时间排序，最新的在前
     statusList.sort((a, b) => 
       new Date(b.lastReportTime) - new Date(a.lastReportTime)
     );
@@ -192,6 +416,11 @@ app.get('/api/status', (req, res) => {
       timestamp: new Date().toISOString(),
       totalNodes: statusList.length,
       expiredNodes: statusList.filter(n => n.isExpired).length,
+      activeNodes: statusList.filter(n => !n.isExpired).length,
+      config: {
+        maxMetricsPerNode: CONFIG.MAX_METRICS_PER_NODE,
+        nodeExpireTimeSeconds: CONFIG.NODE_EXPIRE_TIME / 1000
+      },
       nodes: statusList
     });
     
@@ -231,10 +460,10 @@ app.get('/api/status/:nodeId', (req, res) => {
       timeSinceLastReport: Math.floor(timeSinceLastReport / 1000),
       isExpired,
       status: nodeInfo.status,
-      registeredAt: nodeInfo.registeredAt.toISOString()
+      registeredAt: nodeInfo.registeredAt.toISOString(),
+      metricsCount: Object.keys(nodeInfo.metrics).length
     };
     
-    // 包含完整的指标时序数据
     nodeStatus.metrics = {};
     for (const [metricName, timeseries] of Object.entries(nodeInfo.metrics)) {
       const recentData = timeseries.slice(-maxMetricsCount);
@@ -262,52 +491,126 @@ app.get('/api/status/:nodeId', (req, res) => {
   }
 });
 
-// API 端点：健康检查
+// API 端点：手动删除节点
+app.delete('/api/status/:nodeId', (req, res) => {
+  try {
+    const { nodeId } = req.params;
+    
+    if (!nodes.has(nodeId)) {
+      return res.status(404).json({
+        success: false,
+        error: `节点不存在: ${nodeId}`
+      });
+    }
+    
+    nodes.delete(nodeId);
+    console.log(`[删除] 节点已被手动删除: ${nodeId}`);
+    
+    res.json({
+      success: true,
+      message: `节点已删除: ${nodeId}`,
+      timestamp: new Date().toISOString()
+    });
+    
+  } catch (error) {
+    console.error(`[错误] 删除节点失败: ${error.message}`);
+    res.status(500).json({
+      success: false,
+      error: '服务器内部错误'
+    });
+  }
+});
+
+// API 端点：健康检查（不需要认证）
 app.get('/health', (req, res) => {
   res.json({
     status: 'healthy',
     timestamp: new Date().toISOString(),
     totalNodes: nodes.size,
-    config: CONFIG
+    activeNodes: Array.from(nodes.values()).filter(n => 
+      Date.now() - n.lastReportTime.getTime() <= CONFIG.NODE_EXPIRE_TIME
+    ).length,
+    config: {
+      nodeExpireTimeMinutes: CONFIG.NODE_EXPIRE_TIME / 1000 / 60,
+      cleanupIntervalSeconds: CONFIG.CLEANUP_INTERVAL / 1000,
+      maxTimeseriesEntries: CONFIG.MAX_TIMESERIES_ENTRIES,
+      maxMetricsPerNode: CONFIG.MAX_METRICS_PER_NODE,
+      trustProxy: CONFIG.TRUST_PROXY,
+      enableAuth: CONFIG.ENABLE_AUTH,
+      rateLimitWindowSeconds: CONFIG.RATE_LIMIT_WINDOW / 1000,
+      rateLimitMaxRequests: CONFIG.RATE_LIMIT_MAX_REQUESTS,
+      persistenceEnabled: true,
+      persistenceFile: CONFIG.PERSISTENCE_FILE
+    }
   });
 });
 
+// 启动服务器前先加载持久化数据
+loadDataFromFile();
+
 // 启动服务器
 const server = app.listen(PORT, () => {
-  console.log(`状态汇聚服务已启动`);
+  console.log('='.repeat(60));
+  console.log('状态汇聚服务已启动');
   console.log(`服务地址: http://localhost:${PORT}`);
-  console.log(`API 端点:`);
-  console.log(`  - POST /api/report    节点注册和状态上报`);
-  console.log(`  - GET  /api/status    获取所有节点状态`);
-  console.log(`  - GET  /api/status/:nodeId  获取单个节点状态`);
-  console.log(`  - GET  /health        健康检查`);
-  console.log(`\n配置参数:`);
+  console.log('='.repeat(60));
+  console.log('\nAPI 端点:');
+  console.log('  - POST /api/report    节点注册和状态上报');
+  console.log('  - GET  /api/status    获取所有节点状态');
+  console.log('  - GET  /api/status/:nodeId  获取单个节点状态');
+  console.log('  - DELETE /api/status/:nodeId  手动删除节点');
+  console.log('  - GET  /health        健康检查');
+  console.log('\n配置参数:');
   console.log(`  - 节点过期时间: ${CONFIG.NODE_EXPIRE_TIME / 1000 / 60} 分钟`);
   console.log(`  - 清理检查间隔: ${CONFIG.CLEANUP_INTERVAL / 1000} 秒`);
   console.log(`  - 时序数据保留: ${CONFIG.MAX_TIMESERIES_ENTRIES} 条/指标`);
-  console.log(`\n使用示例:`);
-  console.log(`  1. 启动服务: npm start`);
-  console.log(`  2. 节点上报: node simulate-node.js`);
-  console.log(`  3. 查询状态: node query-status.js`);
+  console.log(`  - 单节点指标上限: ${CONFIG.MAX_METRICS_PER_NODE} 个`);
+  console.log(`  - 代理信任模式: ${CONFIG.TRUST_PROXY ? '开启' : '关闭'}`);
+  console.log(`  - API认证: ${CONFIG.ENABLE_AUTH ? '开启' : '关闭'}`);
+  console.log(`  - 频率限制: ${CONFIG.RATE_LIMIT_MAX_REQUESTS} 次/${CONFIG.RATE_LIMIT_WINDOW / 1000} 秒`);
+  console.log(`  - 数据持久化文件: ${CONFIG.PERSISTENCE_FILE}`);
+  console.log(`  - 持久化间隔: ${CONFIG.PERSISTENCE_INTERVAL / 1000} 秒`);
+  
+  if (CONFIG.ENABLE_AUTH) {
+    console.log('\n⚠️  API认证已开启，请使用以下方式认证:');
+    console.log('   方式1: Header - Authorization: Bearer <token>');
+    console.log('   方式2: Query  - ?token=<token>');
+    console.log(`   当前Token: ${CONFIG.API_TOKEN}`);
+  }
+  
+  console.log('\n使用示例:');
+  console.log('  1. 启动服务: npm start');
+  console.log('  2. 节点上报: node simulate-node.js');
+  console.log('  3. 查询状态: node query-status.js');
+  console.log('='.repeat(60));
 });
 
 // 启动定时清理任务
 setInterval(cleanupExpiredNodes, CONFIG.CLEANUP_INTERVAL);
 console.log(`\n[定时任务] 过期节点清理任务已启动，间隔 ${CONFIG.CLEANUP_INTERVAL / 1000} 秒`);
 
-// 优雅关闭
-process.on('SIGTERM', () => {
-  console.log('\n[关闭] 收到 SIGTERM 信号，正在关闭服务...');
-  server.close(() => {
-    console.log('[关闭] 服务已关闭');
-    process.exit(0);
-  });
-});
+// 启动定时持久化任务
+setInterval(saveDataToFile, CONFIG.PERSISTENCE_INTERVAL);
+console.log(`[定时任务] 数据持久化任务已启动，间隔 ${CONFIG.PERSISTENCE_INTERVAL / 1000} 秒`);
 
-process.on('SIGINT', () => {
-  console.log('\n[关闭] 收到 SIGINT 信号，正在关闭服务...');
+// 优雅关闭
+async function gracefulShutdown(signal) {
+  console.log(`\n[关闭] 收到 ${signal} 信号，正在关闭服务...`);
+  
+  // 保存数据
+  saveDataToFile();
+  
   server.close(() => {
     console.log('[关闭] 服务已关闭');
     process.exit(0);
   });
-});
+  
+  // 强制关闭超时
+  setTimeout(() => {
+    console.error('[关闭] 强制关闭超时');
+    process.exit(1);
+  }, 5000);
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
