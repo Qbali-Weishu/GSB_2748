@@ -6,7 +6,7 @@ const CONFIG = {
   POLL_INTERVAL: parseInt(process.env.POLL_INTERVAL) || 10000,
   INCLUDE_METRICS: process.env.INCLUDE_METRICS !== 'false',
   METRICS_COUNT: parseInt(process.env.METRICS_COUNT) || 5,
-  WATCH_ONLY_DIFF: process.env.WATCH_ONLY_DIFF === 'true',
+  WATCH_ONLY_DIFF: process.env.WATCH_ONLY_DIFF !== 'false',
   API_TOKEN: process.env.API_TOKEN || 'my-secret-token-2024',
   ENABLE_AUTH: process.env.ENABLE_AUTH !== 'false',
 };

@@ -131,6 +131,31 @@ function cleanupExpiredNodes() {
   }
 }
 
+// 辅助函数：清理频率限制存储中的过期IP
+function cleanupRateLimitStore() {
+  const now = Date.now();
+  const windowStart = now - CONFIG.RATE_LIMIT_WINDOW;
+  let cleanedCount = 0;
+  
+  for (const [clientIp, requestHistory] of rateLimitStore.entries()) {
+    // 只保留时间窗口内的请求记录
+    const validRequests = requestHistory.filter(time => time > windowStart);
+    
+    if (validRequests.length === 0) {
+      // 如果没有有效请求，删除整个IP记录
+      rateLimitStore.delete(clientIp);
+      cleanedCount++;
+    } else if (validRequests.length < requestHistory.length) {
+      // 更新为只包含有效请求
+      rateLimitStore.set(clientIp, validRequests);
+    }
+  }
+  
+  if (cleanedCount > 0) {
+    console.log(`[清理] 频率限制存储已清理 ${cleanedCount} 个过期IP记录`);
+  }
+}
+
 // 辅助函数：更新时序数据
 function updateTimeseries(nodeInfo, metricName, value, timestamp) {
   if (!nodeInfo.metrics[metricName]) {
@@ -313,18 +338,21 @@ app.post('/api/report', (req, res) => {
       }
     }
     
-    // 收集警告和错误信息
+    // 收集警告信息（所有指标问题都作为警告，不中断正常指标处理）
     if (invalidMetrics.length > 0) {
       warnings.push(`发现 ${invalidMetrics.length} 个无效指标已被忽略`);
       console.log(`[警告] 节点 ${nodeId} 存在无效指标:`, invalidMetrics);
     }
     
     if (skippedMetrics.length > 0) {
-      errors.push(`有 ${skippedMetrics.length} 个指标因超出限制未被处理`);
-      console.log(`[错误] 节点 ${nodeId} 指标超出限制:`, skippedMetrics);
+      warnings.push(`有 ${skippedMetrics.length} 个指标因超出限制未被处理`);
+      console.log(`[警告] 节点 ${nodeId} 指标超出限制:`, skippedMetrics);
     }
     
     console.log(`[上报] 节点状态更新: ${nodeId}`);
+    
+    // 上报成功后立即持久化保存（防止崩溃丢数据）
+    saveDataToFile();
     
     const response = {
       success: true,
@@ -335,12 +363,6 @@ app.post('/api/report', (req, res) => {
     
     if (warnings.length > 0) {
       response.warnings = warnings;
-    }
-    
-    if (errors.length > 0) {
-      response.errors = errors;
-      response.success = false;
-      return res.status(400).json(response);
     }
     
     // 返回无效和跳过的指标详情（如果有）
@@ -588,6 +610,10 @@ const server = app.listen(PORT, () => {
 // 启动定时清理任务
 setInterval(cleanupExpiredNodes, CONFIG.CLEANUP_INTERVAL);
 console.log(`\n[定时任务] 过期节点清理任务已启动，间隔 ${CONFIG.CLEANUP_INTERVAL / 1000} 秒`);
+
+// 启动频率限制存储清理任务
+setInterval(cleanupRateLimitStore, CONFIG.CLEANUP_INTERVAL * 2);
+console.log(`[定时任务] 频率限制存储清理任务已启动，间隔 ${CONFIG.CLEANUP_INTERVAL * 2 / 1000} 秒`);
 
 // 启动定时持久化任务
 setInterval(saveDataToFile, CONFIG.PERSISTENCE_INTERVAL);
